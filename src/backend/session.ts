@@ -440,12 +440,11 @@ export class SSHSession {
         && (filterExtInfo(server.kexAlgorithms)[0] !== this.kexName || server.hostKeyAlgorithms[0] !== this.hostKeyAlgorithm);
       this.cipherC2S = negotiate(client.encryptionC2S, server.encryptionC2S, 'client cipher');
       this.cipherS2C = negotiate(client.encryptionS2C, server.encryptionS2C, 'server cipher');
-      // RFC 4253 negotiates MAC lists even when the chosen AEAD cipher does
-      // not use the result on the wire.
-      const negotiatedMacC2S = negotiate(client.macC2S, server.macC2S, 'client MAC');
-      const negotiatedMacS2C = negotiate(client.macS2C, server.macS2C, 'server MAC');
-      this.macC2S = getCipherSpec(this.cipherC2S).aead ? 'none' : negotiatedMacC2S;
-      this.macS2C = getCipherSpec(this.cipherS2C).aead ? 'none' : negotiatedMacS2C;
+      // OpenSSH AEAD ciphers authenticate packets internally, independently per direction.
+      this.macC2S = getCipherSpec(this.cipherC2S).aead
+        ? 'none' : negotiate(client.macC2S, server.macC2S, 'client MAC');
+      this.macS2C = getCipherSpec(this.cipherS2C).aead
+        ? 'none' : negotiate(client.macS2C, server.macS2C, 'server MAC');
       if (negotiate(client.compressionC2S, server.compressionC2S, 'client compression') !== 'none'
         || negotiate(client.compressionS2C, server.compressionS2C, 'server compression') !== 'none') {
         throw new Error('SSH compression is not supported');
