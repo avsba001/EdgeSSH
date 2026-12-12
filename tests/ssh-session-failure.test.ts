@@ -105,3 +105,10 @@ test('AEAD ignores disjoint MAC lists only in the corresponding direction', asyn
   await assert.rejects(negotiateTransport(ctr, gcm, unsupported, mac), /No common client MAC/);
   await assert.rejects(negotiateTransport(gcm, ctr, mac, unsupported), /No common server MAC/);
 });
+
+test('CTR prefers EtM and negotiates each SHA-2 variant independently', async () => {
+  const ctr = 'aes256-ctr';
+  const sha256 = 'hmac-sha2-256-etm@openssh.com';
+  const sha512 = 'hmac-sha2-512-etm@openssh.com';
+  assert.deepEqual(await negotiateTransport(ctr, ctr, 'hmac-sha2-256,' + sha512, sha256), [sha512, sha256]);
+});

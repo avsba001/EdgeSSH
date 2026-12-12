@@ -376,12 +376,12 @@ export class SSHSession {
       // NEWKEYS may enable inbound encryption while this same TCP chunk still
       // contains encrypted packets, so recompute framing on every iteration.
       const spec = this.decryptor ? getCipherSpec(this.cipherS2C) : null;
-      const macLength = this.decryptor && !spec?.aead ? getMacSpec(this.macS2C).length : 0;
+      const mac = this.decryptor ? getMacSpec(this.macS2C) : null;
       const packet = await this.parser.nextPacket(
         spec?.blockSize ?? 8,
         this.decryptor ? (data, sequence, aad, commit) => this.decryptor!.decrypt(data, sequence, aad, commit) : (data) => data,
-        Boolean(spec?.aead),
-        macLength,
+        spec?.aead ? 'gcm' : mac?.etm ? 'etm' : 'standard',
+        mac?.length ?? 0,
         this.verifier ? (data, mac, sequence) => this.verifier!.verify(data, sequence, mac) : undefined,
       );
       if (!packet) return;
@@ -1687,11 +1687,18 @@ export class SSHSession {
     });
   }
 
+  private outboundPacketMode(): 'gcm' | 'etm' | 'standard' {
+    if (getCipherSpec(this.cipherC2S).aead) return 'gcm';
+    return getMacSpec(this.macC2S).etm ? 'etm' : 'standard';
+  }
+
   private async sendEncrypted(payload: Uint8Array): Promise<void> {
     await this.serialSend(async () => {
       if (!this.encryptor) throw new Error('SSH encryption is not initialized');
       const spec = getCipherSpec(this.cipherC2S);
-      const packet = await SSHPacketBuilder.build(payload, spec.blockSize, (data, sequence, aad) => this.encryptor!.encrypt(data, sequence, aad), this.sendSequence, spec.aead, this.signer ? (data, sequence) => this.signer!.sign(data, sequence) : undefined);
+      const packet = await SSHPacketBuilder.build(payload, spec.blockSize, (data, sequence, aad) => this.encryptor!.encrypt(data, sequence, aad), this.sendSequence,
+        this.outboundPacketMode(),
+        this.signer ? (data, sequence) => this.signer!.sign(data, sequence) : undefined);
       this.sendSequence = nextSequenceNumber(this.sendSequence);
       await this.write(packet);
     });
@@ -1701,7 +1708,9 @@ export class SSHSession {
     await this.serialSend(async () => {
       if (!this.encryptor) throw new Error('SSH encryption is not initialized');
       const spec = getCipherSpec(this.cipherC2S);
-      const packet = await SSHPacketBuilder.buildWithPayloadWriter(chunk.payloadLength, (target, offset) => channel.writeChannelDataPayload(target, offset, chunk.source, chunk.sourceOffset, chunk.bytesConsumed), spec.blockSize, (data, sequence, aad) => this.encryptor!.encrypt(data, sequence, aad), this.sendSequence, spec.aead, this.signer ? (data, sequence) => this.signer!.sign(data, sequence) : undefined);
+      const packet = await SSHPacketBuilder.buildWithPayloadWriter(chunk.payloadLength, (target, offset) => channel.writeChannelDataPayload(target, offset, chunk.source, chunk.sourceOffset, chunk.bytesConsumed), spec.blockSize, (data, sequence, aad) => this.encryptor!.encrypt(data, sequence, aad), this.sendSequence,
+        this.outboundPacketMode(),
+        this.signer ? (data, sequence) => this.signer!.sign(data, sequence) : undefined);
       this.sendSequence = nextSequenceNumber(this.sendSequence);
       await this.write(packet);
     });
