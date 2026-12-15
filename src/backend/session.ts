@@ -41,14 +41,14 @@ import {
 } from '../ssh/algorithms';
 import { ECDHKeyExchange } from '../ssh/kex-ecdh';
 import { Curve25519KeyExchange, type Curve25519KeyPair } from '../ssh/kex-curve25519';
-import { MlKem768X25519KeyExchange, supportsMlKem768, type MlKem768X25519KeyPair } from '../ssh/kex-mlkem768x25519';
+import { MlKem768X25519KeyExchange, type MlKem768X25519KeyPair } from '../ssh/kex-mlkem768x25519';
 import { KeyDerivation } from '../ssh/keys';
 import { SSHAESCTRCipher, SSHAESGCMCipher, SSHHMAC } from '../ssh/crypto';
 import { SSHAuth } from '../ssh/auth';
 import { SSHChannel, type ChannelDataChunk } from '../ssh/channel';
 import { SFTPHandler } from './sftp-handler';
 import { classifyHostKey } from '../ssh/host-key';
-import { COMPOSITE_HOST_KEY, supportsCompositeHostKey, verifyCompositeHostSignature } from '../ssh/host-key-composite';
+import { COMPOSITE_HOST_KEY, verifyCompositeHostSignature } from '../ssh/host-key-composite';
 import { concat, encodeString, encodeUint32, readUint32, toBufferSource } from '../ssh/utils';
 import { ProcessSnapshotSampler } from './process-snapshot-sampler';
 import { PROCESS_MONITOR_COMMAND, PROCESS_SNAPSHOT_MARKER } from './process-monitor-command';
@@ -63,6 +63,13 @@ export class SSHAuthDefectError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'SSHAuthDefectError';
+  }
+}
+
+export class SSHKeyExchangeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SSHKeyExchangeError';
   }
 }
 
@@ -274,7 +281,7 @@ export class SSHSession {
   close(normal = false, failureCode = 1011): void {
     if (this.phase === 'closed') return;
     this.phase = 'closed';
-    this.hybridPair = null;
+    this.clearEphemeralKeys();
     for (const forward of this.forwards.values()) forward.abort(new Error('SSH session closed'));
     this.forwards.clear();
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
@@ -367,7 +374,7 @@ export class SSHSession {
   }
 
   private async startKex(): Promise<void> {
-    this.localKex = KEXInitBuilder.build(supportsMlKem768(), supportsCompositeHostKey());
+    this.localKex = KEXInitBuilder.build();
     await this.sendPlain(this.localKex);
   }
 
@@ -431,6 +438,7 @@ export class SSHSession {
     }
     if (type === SSH_MSG_KEXINIT) {
       if (this.encryptor) throw new Error('SSH rekey is not supported by this terminal session');
+      if (this.remoteKex) throw new SSHKeyExchangeError('Duplicate SSH KEXINIT');
       this.remoteKex = payload;
       const client = parseKEXInit(this.localKex!);
       const server = parseKEXInit(payload);
@@ -450,19 +458,29 @@ export class SSHSession {
         throw new Error('SSH compression is not supported');
       }
       this.status('kex_negotiated', this.kexName);
-      await this.sendEcdhInit();
-      return;
     }
-    if (type === SSH_MSG_KEX_ECDH_REPLY) {
+    if (type === SSH_MSG_KEXINIT || type === SSH_MSG_KEX_ECDH_REPLY) {
       try {
-        await this.handleEcdhReply(payload);
+        if (type === SSH_MSG_KEXINIT) await this.sendEcdhInit();
+        else await this.handleEcdhReply(payload);
       } catch (error) {
-        if (this.kexName === KEX_ALGORITHM_MLKEM768X25519_SHA256 && !this.keys) {
+        if (this.kexName === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
           // RFC 4253 / RFC 10042: SSH_DISCONNECT_KEY_EXCHANGE_FAILED (3).
-          await this.sendPlain(concat(new Uint8Array([SSH_MSG_DISCONNECT]), encodeUint32(3),
-            encodeString('SSH key exchange failed'), encodeString(''))).catch(() => {});
+          const disconnect = concat(new Uint8Array([SSH_MSG_DISCONNECT]), encodeUint32(3),
+            encodeString('SSH key exchange failed'), encodeString(''));
+          try {
+            if (this.encryptor) await this.sendEncrypted(disconnect);
+            else await this.sendPlain(disconnect);
+          } catch { /* The transport may already be closed. */ }
+          // A failed negotiated hybrid exchange is terminal; never reconnect
+          // repeatedly or silently renegotiate a weaker algorithm.
+          if (!(error instanceof SSHAuthDefectError)) {
+            throw new SSHKeyExchangeError(error instanceof Error ? error.message : 'SSH key exchange failed');
+          }
         }
         throw error;
+      } finally {
+        if (type === SSH_MSG_KEX_ECDH_REPLY) this.clearEphemeralKeys();
       }
       return;
     }
@@ -500,7 +518,9 @@ export class SSHSession {
 
   private async handleEcdhReply(payload: Uint8Array): Promise<void> {
     if (!this.kexName || !this.clientPublic || !this.localKex || !this.remoteKex) throw new Error('Unexpected key exchange reply');
-    const { hostKey, serverRawPublicKey, signature } = ECDHKeyExchange.parseReply(payload);
+    const { hostKey, serverRawPublicKey, signature } = this.kexName === KEX_ALGORITHM_MLKEM768X25519_SHA256
+      ? MlKem768X25519KeyExchange.parseReply(payload)
+      : ECDHKeyExchange.parseReply(payload);
     let sharedSecret: Uint8Array;
     let hash: Uint8Array;
     if (this.kexName === KEX_ALGORITHM_MLKEM768X25519_SHA256) {
@@ -551,6 +571,13 @@ export class SSHSession {
     // ours now also works with servers that wait before sending their NEWKEYS.
     await this.sendPlain(new Uint8Array([SSH_MSG_NEWKEYS]));
     await this.enableOutboundEncryption();
+  }
+
+  private clearEphemeralKeys(): void {
+    this.hybridPair = null;
+    this.curvePair = null;
+    this.ecdhPair = null;
+    this.clientPublic = null;
   }
 
   private async confirmHostKey(fingerprint: string, keyType: string, expectedFingerprint?: string): Promise<boolean> {
@@ -1820,7 +1847,7 @@ export class SSHSession {
   private fail(error: unknown, event: string): void {
     const message = error instanceof Error ? error.message : String(error);
     // 握手由 readLoop 异步推进，必须在这里分类，start() 的调用方无法捕获这些失败。
-    const retryable = !(error instanceof SSHAuthDefectError);
+    const retryable = !(error instanceof SSHAuthDefectError || error instanceof SSHKeyExchangeError);
     this.sendJson({ type: 'error', event, message, ...(retryable ? {} : { retryable: false }) });
     this.close(false, retryable ? 1011 : 4001);
   }
