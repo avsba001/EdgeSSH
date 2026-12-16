@@ -1,3 +1,4 @@
+import { COMPOSITE_HOST_KEY as COMPOSITE, signCompositeUserAuth, verifyCompositeHostSignature } from './host-key-composite.ts';
 import { SSH_MSG_USERAUTH_REQUEST } from '../types.ts';
 import { encodeString, concat, readUint32, toBufferSource } from './utils.ts';
 import { bcryptPbkdf } from './bcrypt-pbkdf.ts';
@@ -51,6 +52,7 @@ const ECDSA_P521_ALGO = { name: 'ECDSA', namedCurve: 'P-521' };
 
 interface ParsedKey {
   signingKey: CryptoKey;
+  mlSigningKey?: CryptoKey;
   rsaPkcs8?: Uint8Array;
   publicKeyBlob: Uint8Array;
   keyType: string;
@@ -103,7 +105,7 @@ export class SSHAuth {
     serverSigAlgs?: string[],
     passphrase?: string,
   ): Promise<Uint8Array> {
-    const { signingKey, publicKeyBlob, keyType, rsaPkcs8 } = await this.parsePrivateKey(privateKeyPEM, passphrase);
+    const { signingKey, mlSigningKey, publicKeyBlob, keyType, rsaPkcs8 } = await this.parsePrivateKey(privateKeyPEM, passphrase);
 
     let requestAlgo = keyType;
     let signatureAlgo = keyType;
@@ -132,7 +134,11 @@ export class SSHAuth {
     let rawSignature: Uint8Array;
     let signatureBlob: Uint8Array;
 
-    if (keyType === SSH_ED25519) {
+    if (keyType === COMPOSITE) {
+      if (!mlSigningKey) throw new Error('Missing ML-DSA signing key');
+      rawSignature = await signCompositeUserAuth(mlSigningKey, signingKey, dataToSign);
+      signatureBlob = concat(encodeString(COMPOSITE), encodeString(rawSignature));
+    } else if (keyType === SSH_ED25519) {
       rawSignature = new Uint8Array(await crypto.subtle.sign(ED25519_ALGO, signingKey, toBufferSource(dataToSign)));
       signatureBlob = concat(
         encodeString(SSH_ED25519),
@@ -222,8 +228,47 @@ export class SSHAuth {
   }
 
   /**
-   * Parse an OpenSSH private key and detect its type.
+   * Parse an OpenSSH ML-DSA-44 + Ed25519 user key.
    */
+  private static async parseCompositeKey(
+    section: Uint8Array, offset: number, publicKeyBlob: Uint8Array, blockSize: number,
+  ): Promise<ParsedKey> {
+    const pub = this.readSSHString(section, offset, 'composite public key');
+    const type = encodeString(COMPOSITE);
+    if (pub.value.length !== 1312 + 32 || !this.bytesEqual(publicKeyBlob, concat(type, encodeString(pub.value)))) {
+      throw new Error('Invalid or mismatched composite public key');
+    }
+    // OpenSSH stores the ML-DSA-44 seed followed by the Ed25519 seed.
+    const secret = this.readSSHString(section, pub.offset, 'composite private key');
+    let der: Uint8Array<ArrayBuffer> | undefined;
+    try {
+      if (secret.value.length !== 64) throw new Error('Malformed composite private key length');
+      this.validatePrivateSectionTail(section, secret.offset, blockSize);
+      const importSeed = crypto.subtle.importKey as unknown as (
+        format: 'raw-seed', data: BufferSource, algorithm: string, extractable: boolean, usages: KeyUsage[],
+      ) => Promise<CryptoKey>;
+      const seed = secret.value.slice(0, 32);
+      let mlSigningKey: CryptoKey;
+      try {
+        mlSigningKey = await importSeed.call(crypto.subtle, 'raw-seed', seed, 'ML-DSA-44', false, ['sign']);
+      } catch {
+        throw new Error('Runtime cannot import ML-DSA-44 private seeds');
+      } finally { seed.fill(0); }
+      der = toBufferSource(this.buildEd25519PKCS8(secret.value.subarray(32)));
+      const signingKey = await crypto.subtle.importKey('pkcs8', der, ED25519_ALGO, false, ['sign']);
+      // Validate both seeds even for keychain imports that never send a login packet.
+      const probe = crypto.getRandomValues(new Uint8Array(32));
+      const signature = await signCompositeUserAuth(mlSigningKey, signingKey, probe);
+      if (!await verifyCompositeHostSignature(publicKeyBlob, type.length, signature, probe)) {
+        throw new Error('Composite private seeds do not match the public key');
+      }
+      return { signingKey, mlSigningKey, publicKeyBlob, keyType: COMPOSITE };
+    } finally {
+      der?.fill(0);
+      secret.value.fill(0);
+    }
+  }
+
   private static async parsePrivateKey(pem: string, passphrase?: string): Promise<ParsedKey> {
     // 兼容真实场景：部分工具导出的密钥行尾会有空格/制表符，这里容忍任意空白，
     // 并在下一步统一剔除，只对 base64 本体做严格解码。
@@ -332,6 +377,14 @@ export class SSHAuth {
     if (po + ktLen > privateBytes.length) throw new Error('Malformed private key type');
     const keyType = this.decodeText(privateBytes.slice(po, po + ktLen), 'private key type'); po += ktLen;
 
+    if (keyType === COMPOSITE) {
+      try {
+        return await this.parseCompositeKey(privateBytes, po, publicKeyBlob, blockSize);
+      } finally {
+        privateBytes.fill(0);
+        raw.fill(0);
+      }
+    }
     // Parse based on key type
     if (keyType === SSH_ED25519) {
       return this.parseEd25519Key(privateBytes, po, publicKeyBlob, blockSize);

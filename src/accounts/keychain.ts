@@ -78,9 +78,12 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
     }
   }
   catch (error) {
+    if (error instanceof Error && error.message === 'Runtime cannot import ML-DSA-44 private seeds') {
+      throw new APIError('当前运行环境无法导入 ML-DSA-44 私钥，请检查 Workers 原生加密支持。');
+    }
     throw new APIError(error instanceof Error && error.message.startsWith('Incorrect private key passphrase')
       ? '私钥口令不正确。'
-      : '私钥无效，仅支持 OpenSSH Ed25519、RSA 或 ECDSA 私钥。');
+      : '私钥无效，仅支持 OpenSSH Ed25519、RSA、ECDSA 或 ML-DSA-44 + Ed25519 复合私钥。');
   }
   if (body.publicKey !== undefined && typeof body.publicKey !== 'string') throw new APIError('公钥格式无效。');
   const suppliedPublicKey = typeof body.publicKey === 'string' ? body.publicKey.trim() : '';

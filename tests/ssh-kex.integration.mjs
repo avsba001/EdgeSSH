@@ -18,6 +18,8 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const sshd = process.env.EDGESSH_TEST_SSHD || '/usr/sbin/sshd';
 const hybrid = 'mlkem768x25519-sha256';
 const legacy = ['curve25519-sha256', 'ecdh-sha2-nistp256'];
+// Set EDGESSH_TEST_COMPOSITE_AUTH=1 with a matching ssh-keygen and sshd.
+const compositeAuth = process.env.EDGESSH_TEST_COMPOSITE_AUTH === '1';
 const useWorkerd = process.env.EDGESSH_TEST_WORKERD === '1';
 let skip;
 try {
@@ -56,6 +58,7 @@ async function startOpenSSH(directory, algorithms, transport = []) {
     `AuthorizedKeysFile "${join(directory, 'authorized_keys')}"`,
     `AllowUsers ${userInfo().username}`,
     'StrictModes no',
+    ...(compositeAuth ? ['PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519'] : []),
     'PasswordAuthentication no',
     'KbdInteractiveAuthentication no',
     'UsePAM no',
@@ -162,7 +165,9 @@ test(`SSHSession in ${useWorkerd ? 'workerd' : 'Node'} interoperates with OpenSS
       mf = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(options) : options);
       await mf.ready;
     }
-    for (const path of [key, hostKey]) execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', path]);
+    const userType = compositeAuth ? 'mldsa44-ed25519' : 'ed25519';
+    execFileSync('ssh-keygen', ['-q', '-t', userType, '-N', '', '-f', key]);
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', hostKey]);
     await writeFile(join(directory, 'authorized_keys'), `restrict ${await readFile(`${key}.pub`, 'utf8')}`);
     const privateKey = await readFile(key, 'utf8');
     const hostBlob = Buffer.from((await readFile(`${hostKey}.pub`, 'utf8')).trim().split(/\s+/)[1], 'base64');
