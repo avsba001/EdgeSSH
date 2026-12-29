@@ -1,3 +1,7 @@
+import {
+  classicalPublic, compositeMessage, decodeScalars, isComposite, P384_HOST_KEY, suites,
+  verifyCompositeHostSignature, type CompositeType,
+} from './host-key-composite.ts';
 import { SSH_MSG_USERAUTH_REQUEST } from '../types.ts';
 import { encodeString, concat, readUint32, toBufferSource } from './utils.ts';
 import { bcryptPbkdf } from './bcrypt-pbkdf.ts';
@@ -51,6 +55,7 @@ const ECDSA_P521_ALGO = { name: 'ECDSA', namedCurve: 'P-521' };
 
 interface ParsedKey {
   signingKey: CryptoKey;
+  mlKey?: CryptoKey;
   rsaPkcs8?: Uint8Array;
   publicKeyBlob: Uint8Array;
   keyType: string;
@@ -103,7 +108,7 @@ export class SSHAuth {
     serverSigAlgs?: string[],
     passphrase?: string,
   ): Promise<Uint8Array> {
-    const { signingKey, publicKeyBlob, keyType, rsaPkcs8 } = await this.parsePrivateKey(privateKeyPEM, passphrase);
+    const { signingKey, mlKey, publicKeyBlob, keyType, rsaPkcs8 } = await this.parsePrivateKey(privateKeyPEM, passphrase);
 
     let requestAlgo = keyType;
     let signatureAlgo = keyType;
@@ -132,7 +137,11 @@ export class SSHAuth {
     let rawSignature: Uint8Array;
     let signatureBlob: Uint8Array;
 
-    if (keyType === SSH_ED25519) {
+    if (isComposite(keyType)) {
+      if (!mlKey) throw new Error('Missing ML-DSA signing key');
+      rawSignature = await this.signComposite(keyType, mlKey, signingKey, dataToSign);
+      signatureBlob = concat(encodeString(keyType), encodeString(rawSignature));
+    } else if (keyType === SSH_ED25519) {
       rawSignature = new Uint8Array(await crypto.subtle.sign(ED25519_ALGO, signingKey, toBufferSource(dataToSign)));
       signatureBlob = concat(
         encodeString(SSH_ED25519),
@@ -207,6 +216,18 @@ export class SSHAuth {
     }
     throw new Error(`unsupported ECDSA key type: ${keyType}`);
   }
+  private static async signComposite(type: CompositeType, mlKey: CryptoKey, signingKey: CryptoKey, data: Uint8Array) {
+    const { ml, classic, label } = suites[type];
+    const message = await compositeMessage(type, data);
+    const params = { name: ml, context: toBufferSource(label) };
+    const [pq, ec] = await Promise.all([
+      crypto.subtle.sign(params, mlKey, message),
+      crypto.subtle.sign(classic, signingKey, message),
+    ]);
+    const raw = new Uint8Array(ec);
+    return concat(new Uint8Array(pq), type === P384_HOST_KEY ? this.ecdsaWebCryptoToSSH(raw, 48) : raw);
+  }
+
   private static ecdsaWebCryptoToSSH(sigBytes: Uint8Array, coordBytes: number): Uint8Array {
     if (sigBytes.length < 2) throw new Error('ECDSA signature is too short');
 
@@ -332,6 +353,33 @@ export class SSHAuth {
     if (po + ktLen > privateBytes.length) throw new Error('Malformed private key type');
     const keyType = this.decodeText(privateBytes.slice(po, po + ktLen), 'private key type'); po += ktLen;
 
+    if (isComposite(keyType)) {
+      const pub = this.readSSHString(privateBytes, po, 'composite public key');
+      const priv = this.readSSHString(privateBytes, pub.offset, 'composite private key');
+      this.validatePrivateSectionTail(privateBytes, priv.offset, blockSize);
+      const encodedType = encodeString(keyType);
+      if (!this.bytesEqual(publicKeyBlob, concat(encodedType, encodeString(pub.value)))) {
+        throw new Error('Composite outer public key does not match private section');
+      }
+      classicalPublic(keyType, pub.value);
+      const p384 = keyType === P384_HOST_KEY;
+      if (priv.value.length < 32 || (!p384 && priv.value.length !== 64)) throw new Error('Invalid composite private key');
+      const secret = priv.value.subarray(32);
+      const pkcs8 = p384 ? this.buildECDSAPKCS8('P-384', decodeScalars(secret, 1)) : this.buildEd25519PKCS8(secret);
+      const { ml, classic } = suites[keyType];
+      const subtle = crypto.subtle as unknown as {
+        importKey(format: 'raw-seed', seed: BufferSource, algorithm: string, extractable: boolean, usage: ['sign']): Promise<CryptoKey>;
+      };
+      const mlKey = await subtle.importKey('raw-seed', toBufferSource(priv.value.subarray(0, 32)), ml, false, ['sign']);
+      const signingKey = await crypto.subtle.importKey('pkcs8', toBufferSource(pkcs8), classic, false, ['sign']);
+      // Bind both private components to the supplied public key before saving or signing.
+      const probe = crypto.getRandomValues(new Uint8Array(32));
+      const proof = await this.signComposite(keyType, mlKey, signingKey, probe);
+      if (!await verifyCompositeHostSignature(publicKeyBlob, encodedType.length, proof, probe, keyType)) {
+        throw new Error('Composite public and private keys do not match');
+      }
+      return { signingKey, mlKey, publicKeyBlob, keyType };
+    }
     // Parse based on key type
     if (keyType === SSH_ED25519) {
       return this.parseEd25519Key(privateBytes, po, publicKeyBlob, blockSize);
