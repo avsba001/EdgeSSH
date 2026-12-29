@@ -55,7 +55,7 @@ test('默认直接导入，生成填入公私钥后单独保存、复制、编�
   await page.getByRole('button', { name: '新建密钥', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: '新建密钥', exact: true });
   await dialog.getByLabel('名称', { exact: true }).fill('Production Ed25519');
-  await expect(dialog.locator('select')).toHaveCount(0);
+  await expect(dialog.getByLabel('生成密钥类型')).toHaveValue('ssh-ed25519');
   await expect(dialog.locator('[name="privateKey"]')).toBeVisible();
   await expect(dialog.locator('[name="publicKey"]')).toBeVisible();
   await expect(dialog.locator('[name="privateKey"]')).toHaveValue('');
@@ -312,3 +312,17 @@ test('密钥链响应式布局与登录失效清理', async ({ page }, testInfo)
   await expect(page.locator('.keychain-dialog')).toBeHidden();
   await expect(page.locator('.keychain-row')).toHaveCount(0);
 });
+
+for (const type of ['ssh-mldsa87-p384', 'ssh-mldsa44-ed25519']) {
+  test('选择混合签名类型后仅生成、不自动保存 ' + type, async ({ page }) => {
+    const f = await fixture(page, true);
+    await page.locator('#rail-keychain').click();
+    await page.getByRole('button', { name: '新建密钥', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '新建密钥', exact: true });
+    await dialog.getByLabel('生成密钥类型').selectOption(type);
+    await dialog.getByRole('button', { name: '生成', exact: true }).click();
+    await expect(dialog.locator('[name="privateKey"]')).toHaveValue(generated.privateKey);
+    expect(f.writes.find(call => call.path === '/api/keychain/generate')?.body).toEqual({ type });
+    expect(f.writes.some(call => call.path === '/api/keychain')).toBe(false);
+  });
+}
