@@ -79,4 +79,4 @@ export const saveKeychainKey = async (input: KeychainInput, id?: string): Promis
 export const removeKeychainKey = (id: string): Promise<{ ok: boolean }> => api(`/api/keychain/${id}`, 'DELETE');
 /** 导出私钥：加密私钥会附带口令，否则下载的文件无法使用。 */
 export const exportKeychainKey = (id: string): Promise<{ privateKey: string; passphrase?: string }> => api(`/api/keychain/${id}/private-key`, 'POST');
-export const generateKeychainKey = (): Promise<{ privateKey: string; publicKey: string }> => api('/api/keychain/generate', 'POST', {});
+export const generateKeychainKey = (type = 'ssh-ed25519'): Promise<{ privateKey: string; publicKey: string }> => api('/api/keychain/generate', 'POST', type === 'ssh-ed25519' ? {} : { type });
