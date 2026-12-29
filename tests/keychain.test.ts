@@ -75,32 +75,44 @@ test('生成 OpenSSH Ed25519 私钥可被现有认证器解析并签名', async 
   assert.notEqual(await generatePrivateKey(), privateKey);
 });
 
-test('真实 workerd 支持 Ed25519 生成、OpenSSH 认证和密文往返', async () => {
-  const result = await build({ stdin: { contents: `
-    import { generatePrivateKey } from './src/accounts/key-generation.ts';
-    import { SSHAuth } from './src/ssh/auth.ts';
-    import { encryptHost, decryptHost } from './src/accounts/crypto.ts';
-    export default { async fetch() {
-      const privateKey = await generatePrivateKey();
-      const info = await SSHAuth.publicKeyInfo(privateKey);
-      const secret = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
-      const encrypted = await encryptHost({ privateKey }, secret, 'owner', 'keychain:test');
-      const decoded = await decryptHost(encrypted, secret, 'owner', 'keychain:test');
-      const packet = await SSHAuth.buildPublicKeyAuthRequest('root', decoded.privateKey, new Uint8Array(32));
-      return Response.json({ ...info, roundtrip: decoded.privateKey === privateKey, signed: packet.length > 100 });
-    } };`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, format: 'esm', platform: 'neutral', write: false });
-  const mf = new Miniflare({ workers: [{ config: {
-    name: 'keychain-test', compatibilityDate: '2026-07-01',
-    manifest: { mainModule: 'worker.js', modulesRoot: process.cwd(), modules: { 'worker.js': { type: 'esm', contents: result.outputFiles[0].text } } },
-  } }] });
-  try {
-    const response = await mf.dispatchFetch('https://test.example');
-    assert.equal(response.status, 200);
-    const data = await response.json() as any;
-    assert.equal(data.roundtrip, true); assert.equal(data.signed, true);
-    assert.match(data.publicKey, /^ssh-ed25519 /); assert.match(data.fingerprint, /^SHA256:/);
-  } finally { await mf.dispose(); }
-});
+for (const type of ['ssh-ed25519', 'ssh-mldsa44-ed25519', 'ssh-mldsa87-p384']) {
+  test('真实 workerd 生成、OpenSSH 认证和密文往返 ' + type, async () => {
+    const result = await build({ stdin: { contents: `
+      import { generatePrivateKey } from './src/accounts/key-generation.ts';
+      import { SSHAuth } from './src/ssh/auth.ts';
+      import { encryptHost, decryptHost } from './src/accounts/crypto.ts';
+      export default { async fetch() {
+        const privateKey = await generatePrivateKey('${type}');
+        const info = await SSHAuth.publicKeyInfo(privateKey);
+        const secret = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
+        const encrypted = await encryptHost({ privateKey }, secret, 'owner', 'keychain:test');
+        const decoded = await decryptHost(encrypted, secret, 'owner', 'keychain:test');
+        const packet = await SSHAuth.buildPublicKeyAuthRequest('root', decoded.privateKey, new Uint8Array(32));
+        return Response.json({ ...info, roundtrip: decoded.privateKey === privateKey, signed: packet.length > 100 });
+      } };`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, format: 'esm', platform: 'neutral', write: false });
+    const mf = new Miniflare({ workers: [{ config: {
+      name: 'keychain-test', compatibilityFlags: ['webcrypto_modern_algorithms'], compatibilityDate: '2026-07-01',
+      manifest: { mainModule: 'worker.js', modulesRoot: process.cwd(), modules: { 'worker.js': { type: 'esm', contents: result.outputFiles[0].text } } },
+    } }] });
+    try {
+      const response = await mf.dispatchFetch('https://test.example');
+      assert.equal(response.status, 200);
+      const data = await response.json() as any;
+      assert.equal(data.roundtrip, true); assert.equal(data.signed, true);
+      assert.equal(data.publicKey.split(' ')[0], type); assert.match(data.fingerprint, /^SHA256:/);
+    } finally { await mf.dispose(); }
+  });
+
+  test('生成和保存 ' + type, async context => {
+    const f = fixture(); context.after(() => f.sqlite.close());
+    const pair = await (await f.request('POST', 'generate', { type })).json();
+    assert.equal(pair.publicKey.split(' ')[0], type);
+    const saved = await (await f.request('POST', '', { name: type, privateKey: pair.privateKey, publicKey: pair.publicKey })).json();
+    assert.equal(saved.key.fingerprint, pair.fingerprint);
+    assert.equal(saved.key.privateKey, undefined);
+    assert.equal((await readKeychainKey(f.env, 'owner', saved.key.id)).privateKey, pair.privateKey);
+  });
+}
 
 test('单独生成匹配的公私钥但不保存，确认后可加密入库', async (context) => {
   const f = fixture(); context.after(() => f.sqlite.close());
@@ -114,6 +126,7 @@ test('单独生成匹配的公私钥但不保存，确认后可加密入库', as
   const saved = await (await f.request('POST', '', { name: '确认保存', privateKey: pair.privateKey, publicKey: pair.publicKey })).json();
   assert.equal(saved.key.privateKey, undefined);
   assert.equal((await readKeychainKey(f.env, 'owner', saved.key.id)).privateKey, pair.privateKey);
+  await assert.rejects(f.request('POST', 'generate', { type: 'unknown' }), /不支持/);
   await assert.rejects(f.request('GET', 'generate'), /不支持/);
   await assert.rejects(f.request('POST', 'generate', { name: '不需要名称' }), /空对象/);
 });
