@@ -47,7 +47,7 @@ import { SSHAESCTRCipher, SSHAESGCMCipher, SSHHMAC } from './crypto';
 import { SSHAuth } from './auth';
 import { SSHChannel, type ChannelDataChunk } from './channel';
 import { classifyHostKey } from './host-key';
-import { COMPOSITE_HOST_KEY, verifyCompositeHostSignature } from './host-key-composite';
+import { isComposite, verifyCompositeHostSignature } from './host-key-composite';
 import { concat, encodeString, encodeUint32, readUint32, toBufferSource } from './utils';
 import type { SSHDuplex } from './duplex';
 import { SSHChannelStream } from './channel-stream';
@@ -449,11 +449,11 @@ export class SSHClient {
     const signatureField = this.readBytes(signature, sigOffset);
     if (signatureField.next !== signature.length) throw new Error('Malformed SSH host signature');
     const rawSignature = signatureField.value;
-    if (keyType.value === COMPOSITE_HOST_KEY) {
-      if (this.hostKeyAlgorithm !== COMPOSITE_HOST_KEY || signatureType.value !== COMPOSITE_HOST_KEY) {
+    if (isComposite(keyType.value)) {
+      if (this.hostKeyAlgorithm !== keyType.value || signatureType.value !== keyType.value) {
         throw new Error('Composite host key or signature does not match the negotiated algorithm');
       }
-      return verifyCompositeHostSignature(hostKey, offset, rawSignature, hash);
+      return verifyCompositeHostSignature(hostKey, offset, rawSignature, hash, keyType.value);
     }
     if (keyType.value === 'ssh-ed25519') {
       if (this.hostKeyAlgorithm !== 'ssh-ed25519' || signatureType.value !== 'ssh-ed25519') throw new Error('Ed25519 host key or signature does not match the negotiated algorithm');
