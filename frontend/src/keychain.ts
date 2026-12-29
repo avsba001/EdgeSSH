@@ -33,7 +33,12 @@ export class Keychain extends EventTarget {
         <div class="dialog-heading"><h2 id="keychain-dialog-title">新建密钥</h2><button type="button" class="home-button" data-close aria-label="关闭" title="关闭"></button></div>
         <div class="host-form-grid">
           <label class="wide">名称<input name="name" maxlength="80" required></label>
-          <div class="wide keychain-key-actions"><button type="button" class="home-button" data-generate title="生成 Ed25519 密钥">生成</button></div>
+          <label class="wide">生成密钥类型<select name="keyType">
+            <option value="ssh-ed25519">Ed25519</option>
+            <option value="ssh-mldsa87-p384">ML-DSA-87 / P-384</option>
+            <option value="ssh-mldsa44-ed25519">ML-DSA-44 / Ed25519</option>
+          </select></label>
+          <div class="wide keychain-key-actions"><button type="button" class="home-button" data-generate title="生成所选类型的密钥">生成</button></div>
           <label class="wide">私钥<textarea name="privateKey" rows="6" maxlength="65536" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
           <label class="wide">私钥文件<input name="file" type="file" accept=".pem,.key,.openssh,text/plain"></label>
           <label class="wide">私钥口令<input name="passphrase" type="password" maxlength="1024" autocomplete="off"><small class="credential-help">私钥若用口令加密，请在此填写口令；未加密则留空。</small></label>
@@ -63,8 +68,8 @@ export class Keychain extends EventTarget {
     window.addEventListener('auth-required', () => this.clear());
   }
 
-  private field(name: string): HTMLInputElement | HTMLTextAreaElement {
-    return this.form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
+  private field(name: string): HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement {
+    return this.form.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
   }
 
   async load(): Promise<void> {
@@ -170,10 +175,10 @@ export class Keychain extends EventTarget {
     const generation = this.generation, editorGeneration = this.editorGeneration;
     this.busy = true; button.disabled = true; submit.disabled = true;
     button.lastChild!.textContent = '生成中…';
-    for (const name of ['privateKey', 'publicKey', 'file', 'passphrase']) this.field(name).disabled = true;
+    for (const name of ['privateKey', 'publicKey', 'file', 'passphrase', 'keyType']) this.field(name).disabled = true;
     this.dialog.querySelector<HTMLElement>('[role="alert"]')!.hidden = true;
     try {
-      const pair = await generateKeychainKey();
+      const pair = await generateKeychainKey(this.field('keyType').value);
       if (generation !== this.generation || editorGeneration !== this.editorGeneration) return;
       this.field('privateKey').value = pair.privateKey; this.field('publicKey').value = pair.publicKey;
       this.field('file').value = ''; this.field('file').setCustomValidity('');
@@ -182,7 +187,7 @@ export class Keychain extends EventTarget {
     } catch (error) { if (generation === this.generation && editorGeneration === this.editorGeneration) this.formError(error); }
     finally {
       this.busy = false; button.disabled = false; submit.disabled = false; button.lastChild!.textContent = '生成';
-      for (const name of ['privateKey', 'publicKey', 'file', 'passphrase']) this.field(name).disabled = false;
+      for (const name of ['privateKey', 'publicKey', 'file', 'passphrase', 'keyType']) this.field(name).disabled = false;
     }
   }
 
