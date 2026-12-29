@@ -1,4 +1,5 @@
 import type { Env } from '../types.ts';
+import { isComposite } from '../ssh/host-key-composite.ts';
 import { SSHAuth } from '../ssh/auth';
 import { decryptHost, encryptHost } from './crypto.ts';
 import { generatePrivateKey } from './key-generation.ts';
@@ -24,8 +25,10 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
   if (pathname === '/api/keychain/generate') {
     if (request.method !== 'POST') throw new APIError('不支持此请求方法。', 405);
     const body = await readJSON(request, 1024);
-    if (Object.keys(body).length) throw new APIError('生成密钥的请求必须为空对象。');
-    const privateKey = await generatePrivateKey();
+    if (Object.keys(body).some(key => key !== 'type')) throw new APIError('生成密钥的请求应为空对象或仅指定 type。');
+    const type = body.type === undefined ? 'ssh-ed25519' : body.type;
+    if (typeof type !== 'string' || (type !== 'ssh-ed25519' && !isComposite(type))) throw new APIError('不支持的密钥类型。');
+    const privateKey = await generatePrivateKey(type);
     // 生成只填入编辑器，用户确认保存前不写数据库。
     return json({ privateKey, ...await SSHAuth.publicKeyInfo(privateKey) });
   }
@@ -80,7 +83,7 @@ export async function keychainRoute(request: Request, env: Env, accountId: strin
   catch (error) {
     throw new APIError(error instanceof Error && error.message.startsWith('Incorrect private key passphrase')
       ? '私钥口令不正确。'
-      : '私钥无效，仅支持 OpenSSH Ed25519、RSA 或 ECDSA 私钥。');
+      : '私钥无效，仅支持 OpenSSH Ed25519、RSA、ECDSA、ML-DSA-44/Ed25519 或 ML-DSA-87/P-384 私钥。');
   }
   if (body.publicKey !== undefined && typeof body.publicKey !== 'string') throw new APIError('公钥格式无效。');
   const suppliedPublicKey = typeof body.publicKey === 'string' ? body.publicKey.trim() : '';
